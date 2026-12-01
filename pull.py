@@ -53,6 +53,8 @@ LOG_PATH = os.path.join(ROOT, "pull.log")
 
 ESPN_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
 ESPN_SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary"
+NBA_SCHEDULE = "https://cdn.nba.com/static/json/staticData/scheduleLeagueV2.json"
+SEASON_END = date(2027, 4, 20)     # last regular-season day to keep in schedule.json
 
 
 def log(msg):
@@ -197,6 +199,68 @@ def pull_date(day, force=False):
 # ----------------------------------------------------------------------
 # ESPN: injuries and odds
 # ----------------------------------------------------------------------
+def build_schedule():
+    """Whole regular season, for fantasy playoff planning: data/schedule.json.
+
+    games: [date (US Eastern), away, home] for every regular-season game. One request to the
+    NBA's public schedule file; ESPN's scoreboard (date range) is the fallback. The file is
+    only rewritten when the schedule changed, so most runs push nothing.
+    """
+    games, source = [], None
+    try:
+        r = requests.get(NBA_SCHEDULE, timeout=60, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.nba.com/"})
+        r.raise_for_status()
+        for gd in r.json()["leagueSchedule"]["gameDates"]:
+            for g in gd.get("games", []):
+                gid = str(g.get("gameId", ""))
+                if not gid.startswith("002"):  # 002 = regular season (skips preseason, cup knockout, playoffs)
+                    continue
+                day = str(g.get("gameDateEst") or g.get("gameDateTimeEst") or "")[:10]
+                away, home = g["awayTeam"].get("teamTricode"), g["homeTeam"].get("teamTricode")
+                if day and away and home:
+                    games.append([day, away, home])
+        source = "nba-cdn"
+    except Exception as exc:
+        log(f"schedule: NBA schedule file failed ({exc}), trying ESPN")
+        games = []
+        fix = {"GS": "GSW", "NY": "NYK", "NO": "NOP", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS", "PHO": "PHX", "BRK": "BKN", "CHO": "CHA"}
+        start = max(SEASON_START, date.today() - timedelta(days=1))
+        while start <= SEASON_END:
+            end = min(start + timedelta(days=27), SEASON_END)
+            try:
+                sb = requests.get(ESPN_SCOREBOARD, params={"dates": start.strftime("%Y%m%d") + "-" + end.strftime("%Y%m%d"), "limit": 1000}, timeout=60).json()
+                for ev in sb.get("events", []):
+                    if (ev.get("season") or {}).get("type") not in (None, 2):
+                        continue
+                    comp = (ev.get("competitions") or [{}])[0]
+                    teams = {c.get("homeAway"): fix.get(c["team"]["abbreviation"], c["team"]["abbreviation"]) for c in comp.get("competitors", [])}
+                    et = datetime.fromisoformat(ev["date"].replace("Z", "+00:00")) - timedelta(hours=5)  # close enough to US Eastern for a date
+                    if "home" in teams and "away" in teams:
+                        games.append([et.date().isoformat(), teams["away"], teams["home"]])
+            except Exception as exc2:
+                log(f"schedule: ESPN {start}..{end} failed: {exc2}")
+            start = end + timedelta(days=1)
+            time.sleep(REQUEST_PAUSE)
+        source = "espn"
+    games = sorted({tuple(g) for g in games if SEASON_START.isoformat() <= g[0] <= SEASON_END.isoformat()})
+    if len(games) < 500:
+        log(f"schedule: only {len(games)} games found, keeping the old file")
+        return
+    path = os.path.join(DATA, "schedule.json")
+    body = {"season": f"{SEASON_START.year}-{str(SEASON_START.year + 1)[2:]}", "source": source, "games": [list(g) for g in games]}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            old = json.load(fh)
+        if old.get("games") == body["games"]:
+            log(f"schedule.json: unchanged ({len(games)} games)")
+            return
+    except Exception:
+        pass
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(body, fh, separators=(",", ":"))
+    log(f"schedule.json: {len(games)} games from {source}")
+
+
 def espn_snapshot():
     """Injuries and betting lines for today's and tomorrow's slates."""
     injuries, odds = {}, []
@@ -660,6 +724,11 @@ def main():
 
     if not args.no_espn:
         espn_snapshot()
+
+    try:
+        build_schedule()
+    except Exception:
+        log(f"schedule.json: error\n{traceback.format_exc()}")
 
     try:
         build_logs()
