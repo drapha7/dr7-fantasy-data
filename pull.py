@@ -53,7 +53,7 @@ LOG_PATH = os.path.join(ROOT, "pull.log")
 
 ESPN_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
 ESPN_SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary"
-NBA_SCHEDULE = "https://cdn.nba.com/static/json/staticData/scheduleLeagueV2.json"
+ESPN_TEAMS = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
 SEASON_END = date(2027, 4, 20)     # last regular-season day to keep in schedule.json
 
 
@@ -199,49 +199,41 @@ def pull_date(day, force=False):
 # ----------------------------------------------------------------------
 # ESPN: injuries and odds
 # ----------------------------------------------------------------------
+def et_date(iso):
+    """A UTC tip time ("2026-10-21T00:00Z") as its US Eastern date. Daylight time runs from the
+    second Sunday of March to the first Sunday of November (no tzdata needed on Windows)."""
+    t = datetime.fromisoformat(iso.replace("Z", "+00:00")).replace(tzinfo=None)
+    y = t.year
+    mar, nov = date(y, 3, 8), date(y, 11, 1)
+    dst_start = datetime(y, 3, 8 + (6 - mar.weekday()) % 7, 7)   # 2 AM EST = 7 AM UTC
+    dst_end = datetime(y, 11, 1 + (6 - nov.weekday()) % 7, 6)    # 2 AM EDT = 6 AM UTC
+    return (t - timedelta(hours=4 if dst_start <= t < dst_end else 5)).date().isoformat()
+
+
 def build_schedule():
     """Whole regular season, for fantasy playoff planning: data/schedule.json.
 
-    games: [date (US Eastern), away, home] for every regular-season game. One request to the
-    NBA's public schedule file; ESPN's scoreboard (date range) is the fallback. The file is
-    only rewritten when the schedule changed, so most runs push nothing.
+    games: [date (US Eastern), away, home] for every regular-season game, from ESPN's public
+    team schedules (30 requests). The file is only rewritten when the schedule changed, so most
+    runs push nothing.
     """
-    games, source = [], None
-    try:
-        r = requests.get(NBA_SCHEDULE, timeout=60, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.nba.com/"})
-        r.raise_for_status()
-        for gd in r.json()["leagueSchedule"]["gameDates"]:
-            for g in gd.get("games", []):
-                gid = str(g.get("gameId", ""))
-                if not gid.startswith("002"):  # 002 = regular season (skips preseason, cup knockout, playoffs)
-                    continue
-                day = str(g.get("gameDateEst") or g.get("gameDateTimeEst") or "")[:10]
-                away, home = g["awayTeam"].get("teamTricode"), g["homeTeam"].get("teamTricode")
-                if day and away and home:
-                    games.append([day, away, home])
-        source = "nba-cdn"
-    except Exception as exc:
-        log(f"schedule: NBA schedule file failed ({exc}), trying ESPN")
-        games = []
-        fix = {"GS": "GSW", "NY": "NYK", "NO": "NOP", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS", "PHO": "PHX", "BRK": "BKN", "CHO": "CHA"}
-        start = max(SEASON_START, date.today() - timedelta(days=1))
-        while start <= SEASON_END:
-            end = min(start + timedelta(days=27), SEASON_END)
-            try:
-                sb = requests.get(ESPN_SCOREBOARD, params={"dates": start.strftime("%Y%m%d") + "-" + end.strftime("%Y%m%d"), "limit": 1000}, timeout=60).json()
-                for ev in sb.get("events", []):
-                    if (ev.get("season") or {}).get("type") not in (None, 2):
-                        continue
-                    comp = (ev.get("competitions") or [{}])[0]
-                    teams = {c.get("homeAway"): fix.get(c["team"]["abbreviation"], c["team"]["abbreviation"]) for c in comp.get("competitors", [])}
-                    et = datetime.fromisoformat(ev["date"].replace("Z", "+00:00")) - timedelta(hours=5)  # close enough to US Eastern for a date
-                    if "home" in teams and "away" in teams:
-                        games.append([et.date().isoformat(), teams["away"], teams["home"]])
-            except Exception as exc2:
-                log(f"schedule: ESPN {start}..{end} failed: {exc2}")
-            start = end + timedelta(days=1)
-            time.sleep(REQUEST_PAUSE)
-        source = "espn"
+    games, seen, source = [], set(), "espn"
+    fix = {"GS": "GSW", "NY": "NYK", "NO": "NOP", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS", "PHO": "PHX", "BRK": "BKN", "CHO": "CHA"}
+    for team_id in range(1, 31):  # ESPN's 30 NBA team ids
+        try:
+            js = requests.get(f"{ESPN_TEAMS}/{team_id}/schedule", params={"season": SEASON_START.year + 1, "seasontype": 2}, timeout=30).json()
+        except Exception as exc:
+            log(f"schedule: ESPN team {team_id} failed: {exc}")
+            continue
+        for ev in js.get("events", []):
+            if ev.get("id") in seen or (ev.get("seasonType") or {}).get("type") not in (None, 2):
+                continue
+            comp = (ev.get("competitions") or [{}])[0]
+            sides = {c.get("homeAway"): fix.get(c["team"]["abbreviation"], c["team"]["abbreviation"]) for c in comp.get("competitors", [])}
+            if "home" in sides and "away" in sides and ev.get("date"):
+                seen.add(ev.get("id"))
+                games.append([et_date(ev["date"]), sides["away"], sides["home"]])
+        time.sleep(0.3)
     games = sorted({tuple(g) for g in games if SEASON_START.isoformat() <= g[0] <= SEASON_END.isoformat()})
     if len(games) < 500:
         log(f"schedule: only {len(games)} games found, keeping the old file")
