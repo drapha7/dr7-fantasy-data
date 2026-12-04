@@ -60,6 +60,7 @@ PBP_SEASON = "2026-27"
 WOWY_TEAMS_PER_RUN = 6             # pbpstats can take 30 s a query: refresh the 6 stalest teams per run
 WOWY_KEY_PLAYERS = 4               # per team: what changes when each of its top-4-minute players sits
 WOWY_MAX_AGE_H = 20                # a team refreshed within this many hours is left alone
+WOWY_BUDGET_S = 600                # stop starting new teams after 10 minutes; the rest wait for the next run
 
 
 def log(msg):
@@ -741,8 +742,11 @@ def build_wowy():
     if not todo:
         log("wowy.json: every team fresh")
         return
-    done = 0
+    done, t0 = 0, time.time()
     for t in todo:
+        if time.time() - t0 > WOWY_BUDGET_S:
+            log(f"  wowy: 10-minute budget used, {len(todo) - done} team(s) left for the next run")
+            break
         tri, tid = t["text"], t["id"]
         base = pbp_players(tid)
         if not base:
