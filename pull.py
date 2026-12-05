@@ -55,6 +55,12 @@ ESPN_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/
 ESPN_SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary"
 ESPN_TEAMS = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
 SEASON_END = date(2027, 4, 20)     # last regular-season day to keep in schedule.json
+PBP = "https://api.pbpstats.com"   # free, no key: possession-level on/off ("with or without you")
+PBP_SEASON = "2026-27"
+WOWY_TEAMS_PER_RUN = 6             # pbpstats can take 30 s a query: refresh the 6 stalest teams per run
+WOWY_KEY_PLAYERS = 4               # per team: what changes when each of its top-4-minute players sits
+WOWY_MAX_AGE_H = 20                # a team refreshed within this many hours is left alone
+WOWY_BUDGET_S = 600                # stop starting new teams after 10 minutes; the rest wait for the next run
 
 
 def log(msg):
@@ -671,10 +677,93 @@ def load_player_games():
                     "to": p.get("turnovers", 0), "fgm": p.get("fieldGoalsMade", 0), "fga": p.get("fieldGoalsAttempted", 0),
                     "ftm": p.get("freeThrowsMade", 0), "fta": p.get("freeThrowsAttempted", 0),
                     "usg": p.get("usagePercentage"),
+                    "st": 1 if p.get("position") else 0,  # started (only starters get a position in the box score)
                 })
     for rec in per.values():
         rec["log"].sort(key=lambda x: x["date"], reverse=True)
     return per
+
+
+# ----------------------------------------------------------------------
+# pbpstats: who gains when a teammate sits ("with or without you")
+# ----------------------------------------------------------------------
+WOWY_FIELDS = (("min", "Minutes"), ("poss", "OffPoss"), ("pts", "Points"), ("reb", "Rebounds"), ("ast", "Assists"),
+               ("tpm", "FG3M"), ("stl", "Steals"), ("blk", "Blocks"), ("to", "Turnovers"), ("usg", "Usage"))
+
+
+def pbp_players(team_id, extra=None):
+    """Season totals per player for one team, optionally filtered (e.g. a teammate off the floor)."""
+    params = {"Season": PBP_SEASON, "SeasonType": "Regular Season", "TeamId": team_id, "Type": "Player"}
+    params.update(extra or {})
+    def call():
+        r = requests.get(f"{PBP}/get-wowy-stats/nba", params=params, timeout=120, headers={"User-Agent": "dr7-fantasy-data"})
+        r.raise_for_status()
+        return r.json()
+    d = retry(call, f"pbpstats {team_id} {extra or ''}")
+    time.sleep(1.0)
+    if not d:
+        return None
+    out = {}
+    for row in d.get("multi_row_table_data") or []:
+        name = row.get("Name") or ""
+        rec = {k: round(float(row.get(src) or 0), 1) for k, src in WOWY_FIELDS}
+        if rec["min"] > 0:
+            rec["n"] = name
+            rec["id"] = str(row.get("EntityId") or "")
+            out[norm_name(name)] = rec
+    return out
+
+
+def build_wowy():
+    """data/wowy.json: per team, every player's totals, and the same totals in the minutes each of the
+    team's top-4-minute players was OFF the floor. The app turns these into per-minute rates and usage,
+    so it can show who picks up shots, rebounds and assists when a questionable player sits."""
+    path = os.path.join(DATA, "wowy.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cur = json.load(fh)
+        if cur.get("season") != PBP_SEASON:
+            cur = {}
+    except (OSError, ValueError):
+        cur = {}
+    teams = cur.get("teams") or {}
+    lst = retry(lambda: requests.get(f"{PBP}/get-teams/nba", timeout=60).json(), "pbpstats teams")
+    if not lst or not lst.get("teams"):
+        log("wowy.json: pbpstats unreachable, kept the old file")
+        return
+    now = datetime.now()
+    def age(t):
+        try:
+            return (now - datetime.fromisoformat(teams[t["text"]]["at"])).total_seconds() / 3600
+        except Exception:
+            return 1e9
+    todo = sorted(lst["teams"], key=age, reverse=True)
+    todo = [t for t in todo if age(t) >= WOWY_MAX_AGE_H][:WOWY_TEAMS_PER_RUN]
+    if not todo:
+        log("wowy.json: every team fresh")
+        return
+    done, t0 = 0, time.time()
+    for t in todo:
+        if time.time() - t0 > WOWY_BUDGET_S:
+            log(f"  wowy: 10-minute budget used, {len(todo) - done} team(s) left for the next run")
+            break
+        tri, tid = t["text"], t["id"]
+        base = pbp_players(tid)
+        if not base:
+            continue
+        rec = {"at": now.isoformat(timespec="seconds"), "id": tid, "players": base, "off": {}}
+        for key, p in sorted(base.items(), key=lambda kv: -kv[1]["min"])[:WOWY_KEY_PLAYERS]:
+            off = pbp_players(tid, {"0Exactly0OnFloor": p["id"]})
+            if off is not None:
+                off.pop(key, None)
+                rec["off"][key] = {"n": p["n"], "players": off}
+        teams[tri] = rec
+        done += 1
+        log(f"  wowy {tri}: {len(base)} players, {len(rec['off'])} key players")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"asOf": now.isoformat(timespec="seconds"), "season": PBP_SEASON, "source": "pbpstats.com", "teams": teams},
+                  fh, separators=(",", ":"), ensure_ascii=False)
+    log(f"wowy.json: {done} team(s) refreshed, {len(teams)} in file")
 
 
 def main():
@@ -684,6 +773,7 @@ def main():
     ap.add_argument("--force", action="store_true", help="rewrite dates already saved")
     ap.add_argument("--no-push", action="store_true", help="skip git commit and push")
     ap.add_argument("--no-espn", action="store_true", help="skip injuries and odds")
+    ap.add_argument("--no-wowy", action="store_true", help="skip pbpstats on/off (with-or-without-you) data")
     ap.add_argument("--history", type=int, default=0, help="one-off: pull this many past seasons, then stop")
     args = ap.parse_args()
 
@@ -726,6 +816,12 @@ def main():
         build_logs()
     except Exception:
         log(f"logs.json: error\n{traceback.format_exc()}")
+
+    if not args.no_wowy:
+        try:
+            build_wowy()
+        except Exception:
+            log(f"wowy.json: error, kept the old file\n{traceback.format_exc()}")
 
     with open(os.path.join(DATA, "meta.json"), "w", encoding="utf-8") as fh:
         json.dump({
