@@ -766,6 +766,77 @@ def build_wowy():
     log(f"wowy.json: {done} team(s) refreshed, {len(teams)} in file")
 
 
+# ---------------------------------------------------------------------------
+# zones.json: where shots come from, for the app's offence and defence maps.
+# Five zones, [made, attempted] each: rim, paint, mid-range, corner 3, above-the-break 3.
+# Defence is by the closest defender: NBA.com only splits that by shot type, not by spot on the floor.
+# ---------------------------------------------------------------------------
+ZONES = (("Restricted Area",), ("In The Paint (Non-RA)",), ("Mid-Range",), ("Left Corner 3", "Right Corner 3"), ("Above the Break 3",))
+ZONE_DEF = (("rim", "Less Than 6Ft", "LT_06"), ("two", "2 Pointers", "FG2"), ("three", "3 Pointers", "FG3"))
+
+
+def zone_rows(ep):
+    """Shot-location tables have a two-level header: (id columns, {zone: [made, attempted]}) per row."""
+    rs = ep.get_dict()["resultSets"]
+    rs = rs[0] if isinstance(rs, list) else rs
+    top, cols = rs["headers"][0], rs["headers"][1]["columnNames"]
+    skip, span, cats = top["columnsToSkip"], top["columnSpan"], top["columnNames"]
+    out = []
+    for r in rs["rowSet"]:
+        by = {c: (int(r[skip + i * span] or 0), int(r[skip + i * span + 1] or 0)) for i, c in enumerate(cats)}
+        out.append((dict(zip(cols[:skip], r[:skip])), [[sum(by[c][k] for c in z) for k in (0, 1)] for z in ZONES]))
+    return out
+
+
+def zone_season(season):
+    """{'players': {key: {id, n, t, s, d}}, 'teams': {tri: zones allowed}} for one season, or None if a table is missing."""
+    from nba_api.stats.endpoints import LeagueDashPlayerShotLocations, LeagueDashTeamShotLocations, LeagueDashPtDefend
+    from nba_api.stats.static import teams as static_teams
+    tri = {t["id"]: t["abbreviation"] for t in static_teams.get_teams()}
+    ep = retry(lambda: LeagueDashPlayerShotLocations(season=season, timeout=TIMEOUT), f"player zones {season}")
+    time.sleep(REQUEST_PAUSE)
+    op = retry(lambda: LeagueDashTeamShotLocations(season=season, measure_type_simple="Opponent", timeout=TIMEOUT), f"opponent zones {season}")
+    time.sleep(REQUEST_PAUSE)
+    if ep is None or op is None:
+        return None
+    players = {}
+    for h, z in zone_rows(ep):
+        if sum(a for _, a in z):
+            players[norm_name(h["PLAYER_NAME"])] = {"id": h["PLAYER_ID"], "n": h["PLAYER_NAME"], "t": h["TEAM_ABBREVIATION"], "s": z}
+    teams = {tri[h["TEAM_ID"]]: z for h, z in zone_rows(op) if h["TEAM_ID"] in tri}
+    for key, cat, pre in ZONE_DEF:
+        dep = retry(lambda: LeagueDashPtDefend(season=season, defense_category=cat, timeout=TIMEOUT), f"defence {cat} {season}")
+        time.sleep(REQUEST_PAUSE)
+        for r in rows(dep, "LeagueDashPTDefend"):
+            made = r.get("FGM_LT_06" if pre == "LT_06" else pre + "M")
+            att = r.get("FGA_LT_06" if pre == "LT_06" else pre + "A")
+            usual = r.get("NS_LT_06_PCT" if pre == "LT_06" else f"NS_{pre}_PCT")
+            p = players.get(norm_name(r["PLAYER_NAME"]))
+            if p and att and usual is not None:
+                p.setdefault("d", {})[key] = [int(made or 0), int(att), round(usual, 3)]  # what these shooters usually hit
+    return {"players": players, "teams": teams} if players and len(teams) == 30 else None
+
+
+def build_zones():
+    path = os.path.join(DATA, "zones.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cur = json.load(fh)
+    except (OSError, ValueError):
+        cur = {}
+    this, last = season_label(SEASON_START.year), season_label(SEASON_START.year - 1)
+    now = zone_season(this)
+    if not now:
+        log("zones.json: NBA.com gave no zone tables, kept the old file")
+        return
+    prev = cur.get("last") if cur.get("lastSeason") == last else None
+    prev = prev or zone_season(last)  # a finished season never changes: fetched once
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"asOf": datetime.now().isoformat(timespec="seconds"), "source": "NBA.com", "season": this, "lastSeason": last if prev else None,
+                   "zones": ["rim", "paint", "mid", "corner3", "top3"], "now": now, "last": prev}, fh, separators=(",", ":"), ensure_ascii=False)
+    log(f"zones.json: {len(now['players'])} players, {len(now['teams'])} defences")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backfill", action="store_true", help="scan the whole season")
@@ -816,6 +887,11 @@ def main():
         build_logs()
     except Exception:
         log(f"logs.json: error\n{traceback.format_exc()}")
+
+    try:
+        build_zones()
+    except Exception:
+        log(f"zones.json: error, kept the old file\n{traceback.format_exc()}")
 
     if not args.no_wowy:
         try:
