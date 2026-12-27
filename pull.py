@@ -11,6 +11,7 @@ Usage
   python pull.py --backfill      # whole season from SEASON_START
   python pull.py --days 7        # last 7 days
   python pull.py --no-push       # write files, skip git
+  python pull.py --injuries      # only the NBA's official injury report (10:30 AM check)
   python pull.py --history 5     # one-off: last 5 past seasons of game logs into data/history/
 
 Run from inside the cloned repo folder.
@@ -837,6 +838,165 @@ def build_zones():
     log(f"zones.json: {len(now['players'])} players, {len(now['teams'])} defences")
 
 
+# ----------------------------------------------------------------------
+# injury_report.json: the NBA's official injury report, with a chance to play
+#   Read three times a day: the 3 AM and 5 PM pulls, and 10:30 AM (run-injuries.bat).
+#   The app falls back to ESPN by itself when this file is more than 12 hours old.
+# ----------------------------------------------------------------------
+REPORT_URL = "https://ak-static.cms.nba.com/referee/injury/Injury-Report_{:%Y-%m-%d_%I_%M%p}.pdf"
+# Share of rotation players (15+ min) in each status at 5 PM ET who played, 2024-25 to Dec 2026.
+PLAYED = {"Out": 0.0, "Doubtful": 0.01, "Probable": 0.97, "Available": 0.97}
+Q_BASE = 0.55
+# Questionable: logistic fit on 2,438 player-games. Trained on 2024-25 alone and tested on later games: Brier 0.234,
+# against 0.248 for status alone. The body part barely matters; whether he played his team's last game matters most.
+Q_PART = (("illness", r"- (non-covid )?illness|illness; |flu|gastro|virus|migraine|covid", -0.060), ("achilles", r"achilles", -0.063),
+          ("ankle", r"ankle", 0.139), ("knee", r"knee|patell|menisc|acl|mcl", 0.116), ("hamstring", r"hamstring", -0.374),
+          ("calf", r"calf|soleus", 0.020), ("groin", r"groin|adductor", -0.037), ("thigh", r"quad|thigh", 0.009), ("hip", r"hip|glute", 0.0),
+          ("back", r"back|lumbar|spine|sacro|disc", 0.092), ("foot", r"foot|toe|plantar|heel|midfoot|metatars", -0.051),
+          ("shoulder", r"shoulder|rotator|labr|trap", -0.247), ("hand", r"hand|wrist|finger|thumb", 0.106), ("arm", r"elbow|arm|bicep|tricep", -0.103),
+          ("face", r"face|nose|nasal|eye|head|jaw|tooth|teeth|orbital", 0.320), ("ribs", r"rib|abdom|oblique|chest|core", 0.052))
+Q_TYPE = (("repair", r"surg|tear|torn|fractur|repair|stress", 0.045), ("management", r"manag|recover|recond|maint", 0.282), ("sprain", r"sprain", -0.106),
+          ("strain", r"strain", 0.082), ("contusion", r"contus|bruis", -0.035), ("soreness", r"sore|tight|irrit|inflam", -0.091),
+          ("spasms", r"spasm", -0.239), ("tendin", r"tendin|tendon", 0.142))
+# Habits: times listed Questionable / times he played (teams, then players with 7+ listings who differ from average)
+Q_TEAMS = "NOP 56/30,IND 108/80,GSW 129/87,CLE 83/38,MIL 82/39,PHX 81/35,DAL 126/70,BKN 38/22,SAS 59/45,CHA 53/22,NYK 86/53,POR 161/81,PHI 106/61,HOU 69/38,MEM 119/68,DET 73/36,LAL 68/44,BOS 75/32,WAS 32/17,ATL 81/43,MIN 77/50,OKC 58/32,SAC 41/22,LAC 58/34,MIA 88/44,UTA 61/31,CHI 119/55,TOR 98/53,ORL 44/16,DEN 109/56"
+Q_PLAYERS = ("jamalmurray 29/13,aarongordon 25/9,anthonyedwards 25/21,lebronjames 24/21,joshgiddey 22/9,pjwashington 22/9,stephencurry 21/18,jamorant 19/8,andrewwiggins 18/8,"
+             "graysonallen 18/5,andrewnembhard 18/14,joelembiid 18/15,tarieason 17/6,tjmcconnell 16/12,nikolajokic 16/11,garypayton 15/6,brandonwilliams 15/11,kawhileonard 15/13,"
+             "lukadoncic 14/14,jalenbrunson 14/11,victorwembanyama 14/10,scottiebarnes 14/10,ayodosunmu 14/6,jonathankuminga 13/9,cadecunningham 13/4,joshhart 13/11,carislevert 12/3,"
+             "quentingrimes 12/5,jaysontatum 12/8,jalensmith 12/5,santialdama 12/8,deandreayton 11/3,mylesturner 11/4,calebmartin 11/3,jamesharden 11/4,aaronnesmith 11/9,stephoncastle 11/9,"
+             "scoothenderson 10/4,davionmitchell 10/3,samhauser 10/4,ivicazubac 10/9,domantassabonis 10/8,quintenpost 10/8,dorianfinneysmith 9/2,najimarshall 9/6,anferneesimons 9/3,"
+             "mikeconley 9/2,desmondbane 9/7,ajgreen 9/3,guisantos 9/6,chetholmgren 9/6,micahpotter 9/6,garytrent 8/3,devinbooker 8/6,kyrieirving 8/3,jrueholiday 8/3,klaythompson 8/2,"
+             "traeyoung 8/6,keyontegeorge 8/6,ruihachimura 7/1,jaracewalker 7/7,matasbuzelis 7/5,marcussmart 7/5,rjbarrett 7/5,alhorford 7/1,zaccharierisacher 7/5,zionwilliamson 7/5,"
+             "juliusrandle 7/7,vitkrejci 7/2,jaylinwilliams 7/2")
+
+
+def habit(table, key, prior):
+    """How far above or below 55% this team or player has been, pulled toward 55% by `prior` listings."""
+    for item in table.split(","):
+        k, v = item.rsplit(" ", 1)
+        if k == key:
+            n, y = map(int, v.split("/"))
+            return (y + Q_BASE * prior) / (n + prior) - Q_BASE
+    return 0.0
+
+
+def play_chance(status, reason, key, team, log=None, team_dates=None, day=None):
+    """Chance he plays, 0 to 1. Questionable uses the fit when he is a rotation player with 8+ games this season."""
+    import math, re
+    if status in PLAYED:
+        return PLAYED[status]
+    past = sorted((g for g in (log or []) if g.get("min", 0) > 0 and (not day or g["date"] < day)), key=lambda g: g["date"])
+    mins = [g["min"] for g in past[-10:]]
+    if len(past) < 8 or sum(mins) / len(mins) < 15:
+        return Q_BASE
+    missed = sum(1 for d in (team_dates or []) if past[-1]["date"] < d and (not day or d < day))
+    low = reason.lower()
+    first = lambda rules: next((w for _, rx, w in rules if re.search(rx, low)), 0.0)
+    z = -0.165 + first(Q_PART) + first(Q_TYPE) + (0.882 if missed >= 4 else 0.592 if missed >= 2 else 0.738 if missed == 1 else 0.0)
+    z += 0.172 * (sum(mins) / len(mins) - 25) / 8 + 0.670 * 2 * habit(Q_PLAYERS, key, 4) + 0.636 * 2 * habit(Q_TEAMS, team, 20)
+    return round(1 / (1 + math.exp(-z)), 3)
+
+
+def report_rows(pages):
+    """pages: one list of (x, y from the top, word) per page. Columns sit at fixed places: date, time, matchup, team,
+    player, status, reason. A long reason wraps above and below its row, so each piece goes to the nearest status."""
+    import re
+    rows, date_, match, team = [], None, "", ""
+    for words in pages:
+        words = [w for w in words if w[1] < 535]                       # drop the page footer
+        head = [w[1] for w in words if w[2] in ("Matchup", "Status")]
+        words = [w for w in words if w[1] > (max(head) + 3 if head else 70)]  # and the title and header
+        cell = lambda y, a, b: " ".join(w[2] for w in sorted(words) if a <= w[0] < b and abs(w[1] - y) <= 1.5).strip()
+        lines = []
+        for y in sorted({round(w[1], 1) for w in words}):
+            if lines and y - lines[-1] <= 1.5:
+                continue
+            lines.append(y)
+        here = []
+        for y in lines:
+            m = re.match(r"(\d\d)/(\d\d)/(\d{4})$", cell(y, 0, 110))
+            if m:
+                date_ = f"{m[3]}-{m[1]}-{m[2]}"
+            if "@" in cell(y, 195, 262):
+                match = cell(y, 195, 262)
+            team = cell(y, 262, 424) or team
+            status = cell(y, 580, 662)
+            if status:
+                here.append([date_, match, team, cell(y, 424, 580), status, [], y])
+        for w in sorted((w for w in words if w[0] >= 662), key=lambda w: (round(w[1]), w[0])):
+            near = min(here, key=lambda r: abs(r[6] - w[1]), default=None)
+            if near and abs(near[6] - w[1]) <= 22:
+                near[5].append(w[2])
+        rows += [r[:5] + [" ".join(r[5])] for r in here if "," in r[3] and r[0]]
+    return rows
+
+
+def eastern_now():
+    """US Eastern time without needing a time zone database (Windows has none)."""
+    from datetime import timezone
+    u = datetime.now(timezone.utc).replace(tzinfo=None)
+    first = lambda month, nth: (lambda d: d + timedelta(days=(6 - d.weekday()) % 7 + 7 * (nth - 1)))(datetime(u.year, month, 1))
+    summer = first(3, 2) + timedelta(hours=7) <= u < first(11, 1) + timedelta(hours=6)
+    return u - timedelta(hours=4 if summer else 5)
+
+
+def build_injury_report():
+    try:
+        import io
+        import pdfplumber
+    except ImportError:
+        log("injury_report.json: skipped, run setup-injury-check.bat once to add the PDF reader")
+        return False
+    from nba_api.stats.static import teams as static_teams
+    et = eastern_now()
+    t = et.replace(minute=et.minute // 15 * 15, second=0, microsecond=0)
+    pdf = None
+    for _ in range(16):  # newest first, back four hours
+        r = requests.get(REPORT_URL.format(t), timeout=30)
+        if r.status_code == 200 and r.content[:4] == b"%PDF":
+            pdf = r.content
+            break
+        t -= timedelta(minutes=15)
+        time.sleep(0.3)
+    if not pdf:
+        log("injury_report.json: no NBA report in the last four hours, kept the old file")
+        return False
+    # the file has no space characters, only 2-point gaps between words, so split on small gaps
+    with pdfplumber.open(io.BytesIO(pdf)) as doc:
+        rows = report_rows([[(w["x0"], w["top"], w["text"]) for w in p.extract_words(x_tolerance=1.2)] for p in doc.pages])
+    if not rows:
+        log("injury_report.json: the report could not be read, kept the old file")
+        return False
+    try:
+        with open(os.path.join(DATA, "logs.json"), encoding="utf-8") as fh:
+            players = json.load(fh)["players"]
+    except (OSError, ValueError, KeyError):
+        players = {}
+    tri = {x["full_name"]: x["abbreviation"] for x in static_teams.get_teams()}
+    tri["LA Clippers"] = "LAC"
+    dates = {}
+    for p in players.values():
+        for g in p.get("log", []):
+            dates.setdefault(p.get("team"), {}).setdefault(g["date"], 0)
+            dates[p.get("team")][g["date"]] += 1
+    out = []
+    for day, match, team, name, status, why in rows:
+        if "G League" in why:
+            continue
+        last, first = [x.strip().replace("- ", "-") for x in name.split(",", 1)]
+        key, abbr = norm_name(f"{first} {last}"), tri.get(team, "")
+        rec = players.get(key, {})
+        real = [d for d, n in dates.get(rec.get("team"), {}).items() if n >= 5]
+        why = why.replace("Injury/Illness - ", "").replace("Injury/Illness -", "").strip()
+        out.append({"k": key, "n": f"{first} {last}", "t": abbr, "d": day, "st": status, "why": why,
+                    "p": play_chance(status, "- " + why, key, abbr, rec.get("log"), real, day)})
+    with open(os.path.join(DATA, "injury_report.json"), "w", encoding="utf-8") as fh:
+        json.dump({"at": datetime.utcnow().isoformat(timespec="seconds") + "Z", "report": t.strftime("%Y-%m-%d %I:%M %p ET"), "source": "NBA official injury report", "rows": out},
+                  fh, separators=(",", ":"), ensure_ascii=False)
+    log(f"injury_report.json: {len(out)} players, report of {t:%b %d %I:%M %p} ET")
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backfill", action="store_true", help="scan the whole season")
@@ -846,7 +1006,13 @@ def main():
     ap.add_argument("--no-espn", action="store_true", help="skip injuries and odds")
     ap.add_argument("--no-wowy", action="store_true", help="skip pbpstats on/off (with-or-without-you) data")
     ap.add_argument("--history", type=int, default=0, help="one-off: pull this many past seasons, then stop")
+    ap.add_argument("--injuries", action="store_true", help="only the NBA injury report, then stop (the 10:30 AM check)")
     args = ap.parse_args()
+
+    if args.injuries:
+        if build_injury_report() and not args.no_push:
+            push()
+        return
 
     if args.history:
         log(f"=== history: last {args.history} season(s)")
@@ -887,6 +1053,11 @@ def main():
         build_logs()
     except Exception:
         log(f"logs.json: error\n{traceback.format_exc()}")
+
+    try:
+        build_injury_report()
+    except Exception:
+        log(f"injury_report.json: error, kept the old file\n{traceback.format_exc()}")
 
     try:
         build_zones()

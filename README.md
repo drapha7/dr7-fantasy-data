@@ -9,6 +9,7 @@ so the app, drapha-PC and Claude all read from one place.
 |---|---|---|
 | `data/games/YYYY-MM-DD.json` | Every final game that date: per-player traditional + advanced + usage stats, team totals, starters/bench | Nightly, append-only |
 | `data/injuries.json` | Current injuries by team, with status and return dates (ESPN) | Every run |
+| `data/injury_report.json` | The NBA's official injury report: status, reason and a chance to play for today's and tomorrow's games | Every run, plus 10:30 AM (`run-injuries.bat`) |
 | `data/odds.json` | Spread and over/under for upcoming games (ESPN) | Every run |
 | `data/logs.json` | Last 30 games per player this season, with position (G/F/C) and usage | Every run |
 | `data/dvp.json` | Defence by position: for each team and G/F/C (plus `all`), how much opponents produced versus their own per-minute norm (1.08 = 8% more), rank 1 = toughest, and `beta`, the per-stat weight the app gives the matchup (re-fit nightly, walk-forward; `tools/dvp_fit.py` prints the backtest) | Every run |
@@ -27,6 +28,8 @@ so the app, drapha-PC and Claude all read from one place.
     python pull.py --history 5  # one-off: last 5 past seasons into data/history/ (about 10 calls)
 
 Dates already saved are skipped, so re-running is safe and cheap.
+
+The 10:30 AM injury check is set up once by double-clicking `setup-injury-check.bat`.
 
 ## Reading it from a Worker
 
