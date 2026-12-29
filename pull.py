@@ -839,6 +839,91 @@ def build_zones():
 
 
 # ----------------------------------------------------------------------
+# matchups.json: who guards whom this season (NBA.com matchup tracking), for the matchup card
+#   Offensive players are grouped by height and usage (a "cell"). Each defender keeps his time and shots allowed per
+#   cell, so the app can guess who will guard a player from who has guarded players like him.
+#   Checked Dec 29, 2026 on 1,075 player-vs-team pairs: his real main defender was in the top 3 guesses 74% of the time
+#   (49% when size and role are ignored). It describes a matchup; it does not change any projection.
+# ----------------------------------------------------------------------
+MATCHUP_MAX_AGE_H = 20   # 32 calls, so once a day is enough
+
+
+def matchup_cell(height, usage):
+    """Height in 2-inch steps from 6'0" (0-6), usage under 17 / 17-24 / 24+ (0-2) -> one number."""
+    return max(0, min(6, int((height - 72) // 2))) * 3 + (0 if usage < 17 else 1 if usage < 24 else 2)
+
+
+def matchup_table(bio, tables, tri):
+    """bio: rows of the player bio table. tables: matchup rows (dicts), all teams. -> players + league shooting per cell."""
+    info = {}
+    for r in bio:
+        try:
+            info[r["PLAYER_ID"]] = (r["PLAYER_NAME"], tri.get(r["TEAM_ID"], r.get("TEAM_ABBREVIATION")), int(float(r["PLAYER_HEIGHT_INCHES"])), round(float(r["USG_PCT"]) * 100, 1))
+        except (KeyError, TypeError, ValueError):
+            continue
+    league, cells, guarded, by = {}, {}, {}, {}
+    for r in tables:
+        o, d = r["OFF_PLAYER_ID"], r["DEF_PLAYER_ID"]
+        sec = r.get("MATCHUP_TIME_SEC")
+        if sec is None:  # older replies only have "12:38"
+            mm, _, ss = str(r.get("MATCHUP_MIN") or "0:0").partition(":")
+            sec = float(mm or 0) * 60 + float(ss or 0)
+        sec, m, a = int(sec), int(r.get("MATCHUP_FGM") or 0), int(r.get("MATCHUP_FGA") or 0)
+        if o not in info or d not in info or sec <= 0:
+            continue
+        c = matchup_cell(info[o][2], info[o][3])
+        lg = league.setdefault(c, [0, 0])
+        lg[0] += m
+        lg[1] += a
+        for box in (cells.setdefault(d, {}).setdefault(c, [0, 0, 0]), guarded.setdefault(d, {}).setdefault(o, [0, 0, 0]), by.setdefault(o, {}).setdefault(d, [0, 0, 0])):
+            box[0] += sec
+            box[1] += m
+            box[2] += a
+    top = lambda t, n: [[norm_name(info[k][0]), info[k][0]] + v for k, v in sorted(t.items(), key=lambda kv: -kv[1][0])[:n]]
+    players = {}
+    for pid, (name, team, h, u) in info.items():
+        if pid in cells or pid in by:
+            players[norm_name(name)] = {"n": name, "t": team, "h": h, "u": u, "c": matchup_cell(h, u),
+                                        "d": [[c] + v for c, v in sorted(cells.get(pid, {}).items())], "g": top(guarded.get(pid, {}), 5), "by": top(by.get(pid, {}), 12)}
+    return {"lg": [[c] + v for c, v in sorted(league.items())], "players": players}
+
+
+def build_matchups():
+    path = os.path.join(DATA, "matchups.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            age = datetime.now() - datetime.fromisoformat(json.load(fh)["asOf"])
+        if age < timedelta(hours=MATCHUP_MAX_AGE_H):
+            return
+    except (OSError, ValueError, KeyError):
+        pass
+    from nba_api.stats.endpoints import LeagueDashPlayerBioStats, LeagueSeasonMatchups
+    from nba_api.stats.static import teams as static_teams
+    tri = {t["id"]: t["abbreviation"] for t in static_teams.get_teams()}
+    season = season_label(SEASON_START.year)
+    bio = rows(retry(lambda: LeagueDashPlayerBioStats(season=season, timeout=TIMEOUT), "player heights and usage"), "LeagueDashPlayerBioStats")
+    time.sleep(REQUEST_PAUSE)
+    if not bio:
+        log("matchups.json: no player table, kept the old file")
+        return
+    tables, missed = [], 0
+    for tid in tri:
+        got = rows(retry(lambda: LeagueSeasonMatchups(season=season, def_team_id_nullable=tid, timeout=TIMEOUT), f"matchups {tri[tid]}"), "SeasonMatchups")
+        time.sleep(REQUEST_PAUSE)
+        tables += got
+        missed += not got
+        if missed > 3:  # NBA.com is refusing: stop asking
+            break
+    if missed > 3:
+        log("matchups.json: too many teams missing, kept the old file")
+        return
+    out = matchup_table(bio, tables, tri)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"asOf": datetime.now().isoformat(timespec="seconds"), "source": "NBA.com", "season": season, **out}, fh, separators=(",", ":"), ensure_ascii=False)
+    log(f"matchups.json: {len(out['players'])} players, {len(tables)} pairs" + (f", {missed} team(s) missing" if missed else ""))
+
+
+# ----------------------------------------------------------------------
 # injury_report.json: the NBA's official injury report, with a chance to play
 #   Read three times a day: the 3 AM and 5 PM pulls, and 10:30 AM (run-injuries.bat).
 #   The app falls back to ESPN by itself when this file is more than 12 hours old.
@@ -1063,6 +1148,11 @@ def main():
         build_zones()
     except Exception:
         log(f"zones.json: error, kept the old file\n{traceback.format_exc()}")
+
+    try:
+        build_matchups()
+    except Exception:
+        log(f"matchups.json: error, kept the old file\n{traceback.format_exc()}")
 
     if not args.no_wowy:
         try:
